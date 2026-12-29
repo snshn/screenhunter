@@ -1,405 +1,420 @@
 /* See LICENSE for license details. */
+#include "screenhunter.h"
+
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
-#include <time.h>
-#include <libgen.h>
 #include <string.h>
-#include <sys/param.h>
+
+#ifndef _WIN32
 #include <unistd.h>
-#include <X11/Xlib.h>
-#define PNG_DEBUG 3
-#include <png.h>
-#include <X11/extensions/XTest.h>
+#endif
 
-#define SCREENHUNTER_VERSION "0.8.2"
-#define SCREENHUNTER_VERBOSE 0
+static const char *progname = "screenhunter";
 
-typedef unsigned char uchar;
-typedef unsigned int uint;
-typedef unsigned long ulong;
-typedef unsigned short ushort;
-
-typedef struct {
-    char *filename;         /* base file name */
-    uint width;             /* width in pixels */
-    uint height;            /* height in pixels */
-    ushort colors;          /* colors per pixel */
-    png_byte color_type;    /* png color type */
-    png_infop info_ptr;     /* png info struct*/
-    png_structp png_ptr;    /* png struct pointer */
-    png_bytep *image_data;  /* png row pointers */
-} Target;
-
-
-/* Executable name */
-char *progname;
-
-/* Default option values */
-uchar optJustScan = 0;
-uchar optOneMatch = 0;
-uchar optKeepPosition = 0;
-uchar optRandom = 0;
-uchar optClicksPerMatch = 1;
-
-void msleep(const uint milliseconds)
+static SHBackend *select_backend(const char *requested)
 {
-    struct timespec ts;
+    SHBackend *candidates[4];
+    size_t count = 0;
 
-    ts.tv_sec = milliseconds / 1000;
-    ts.tv_nsec = (milliseconds % 1000) * 1000000;
+#ifdef SH_BACKEND_WAYLAND
+    candidates[count++] = sh_backend_wayland();
+#endif
+#ifdef SH_BACKEND_X11
+    candidates[count++] = sh_backend_x11();
+#endif
+#ifdef SH_BACKEND_MACOS
+    candidates[count++] = sh_backend_macos();
+#endif
+#ifdef SH_BACKEND_WIN32
+    candidates[count++] = sh_backend_win32();
+#endif
 
-    nanosleep(&ts, NULL);
-}
-
-int randr(const int min, const int max)
-{
-    return rand() % (max + 1 - min) + min;
-}
-
-void aim(Display *display, Window *window, uint x1, uint y1, uint x2, uint y2)
-{
-    if (optRandom) { /* random point within the matching zone */
-        XWarpPointer(display, None, *window, 0, 0, 0, 0,
-                     randr(x1, x2), randr(y1, y2));
-    } else { /* center */
-        XWarpPointer(display, None, *window, 0, 0, 0, 0,
-                     x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2);
-    }
-
-    XFlush(display);
-}
-
-void click(Display *display, const ushort button)
-{
-    XTestFakeButtonEvent (display, button, True, CurrentTime);
-    msleep((optRandom) ? randr(221, 299) : 230);
-    XTestFakeButtonEvent (display, button, False, CurrentTime);
-}
-
-int seek_and_click(char *filename, Display *display,
-                  Window window, XImage *snapshot)
-{
-    FILE *file_ptr;
-    Target target;
-    uchar header[8];
-    int res = 0;
-
-    target.filename = basename(filename);
-
-    /* Open file */
-    if (!(file_ptr = fopen(filename, "rb"))) {
-        fprintf(stderr, "%s: file '%s' could not be opened for reading\n",
-                progname, target.filename);
-        res = -1;
-        goto exit;
-    }
-
-    fread(header, 1, 8, file_ptr);
-    if (png_sig_cmp(header, 0, 8)) {
-        fprintf(stderr, "%s: '%s' is not a valid PNG file\n",
-                progname, target.filename);
-        res = -1;
-        goto fclose_and_exit;
-    }
-
-    /* Initialize an instance of libpng read structure */
-    target.png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
-                                            NULL);
-    if (!target.png_ptr) {
-        fprintf(stderr, "%s: unable to process file '%s'"
-                        "(png_create_read_struct failed)\n",
-                progname, target.filename);
-        res = -1;
-        goto free_read_struct_and_exit;
-    }
-
-    target.info_ptr = png_create_info_struct(target.png_ptr);
-    if (!target.info_ptr) {
-        fprintf(stderr, "%s: unable to process file '%s'"
-                        "(png_create_info_struct failed)\n",
-                progname, target.filename);
-        res = -1;
-        goto free_read_struct_and_exit;
-    }
-
-    if (setjmp(png_jmpbuf(target.png_ptr))) {
-        fprintf(stderr, "%s: unable to process file '%s' (init_io failed)\n",
-                progname, target.filename);
-        res = -1;
-        goto free_read_struct_and_exit;
-    } else {
-        res = 0;
-    }
-
-    png_init_io(target.png_ptr, file_ptr);
-    png_set_sig_bytes(target.png_ptr, 8);
-
-    png_read_info(target.png_ptr, target.info_ptr);
-
-    target.color_type = png_get_color_type(target.png_ptr, target.info_ptr);
-    if (target.color_type == PNG_COLOR_TYPE_RGB) {
-        target.colors = 3;
-    } else if (target.color_type == PNG_COLOR_TYPE_RGBA) {
-        target.colors = 4;
-        if (SCREENHUNTER_VERBOSE) {
-            /* Give a warning about non-opaque pixels */
-            fprintf(stderr, "%s: file '%s' has an alpha channel, "
-                            "all non-opaque pixels "
-                            "will be treated as positive matches\n",
-                    progname, target.filename);
-        }
-    } else {
-        fprintf(stderr, "%s: the required color type is either "
-                        "PNG_COLOR_TYPE_RGB (%d) or PNG_COLOR_TYPE_RGBA (%d), "
-                        "the input file '%s' has unsupported color type (%d)\n",
-                progname,
-                PNG_COLOR_TYPE_RGB, PNG_COLOR_TYPE_RGBA,
-                target.filename, target.color_type);
-        res = -1;
-        goto free_read_struct_and_exit;
-    }
-
-    if (png_get_bit_depth(target.png_ptr, target.info_ptr) != 8) {
-        fprintf(stderr, "%s: file '%s' has bit depth of %d (expected 8)\n",
-                progname, target.filename,
-                png_get_bit_depth(target.png_ptr, target.info_ptr));
-        res = -1;
-        goto free_read_struct_and_exit;
-    }
-
-    target.width = png_get_image_width(target.png_ptr, target.info_ptr);
-    target.height = png_get_image_height(target.png_ptr, target.info_ptr);
-
-    target.image_data = (png_bytep*)malloc(sizeof(png_bytep) * target.height);
-    for (uint target_y = 0 ; target_y < target.height ; target_y++) {
-        target.image_data[target_y] = (png_byte*)malloc(
-            png_get_rowbytes(target.png_ptr, target.info_ptr)
-        );
-    }
-
-    /* Read file */
-    if (setjmp(png_jmpbuf(target.png_ptr))) {
-        fprintf(stderr, "%s: unable to perform read_image on file '%s'\n",
-                progname, target.filename);
-        res = -1;
-        goto free_image_data_and_exit;
-    } else {
-        res = 0;
-    }
-
-    png_read_image(target.png_ptr, target.image_data);
-
-/*
- *
- * 1. we loop through window snapshot's pixels
- * 2. then we initiate a new nested loop, going through target's pixels
- * 3. as long as pixels match, we continue looping
- * 4. if any of the pixels mismatch, we break that loop and go back to 1.
- * 5. if all pixels match, we generate a click within the matching sector
- *
- */
-
-    png_byte *target_row, *target_pixel;
-    uchar *snapshot_pixel;
-    uchar target_has_alpha = target.colors - 3;
-    ulong target_amount_of_pixels = target.width * target.height;
-    ulong ok, matches = 0;
-
-    /* the snapshot loop */
-    for (uint y = 0, ty ; y < snapshot->height - target.height ; y++)
-    {
-        for (uint x = 0, tx ; x < snapshot->width - target.width ; x++)
-        {
-            ok = 0;
-
-            /* the target loop */
-            for (ty = 0 ; ty < target.height && (ok || ty == 0) ; ty++)
-            {
-                target_row = target.image_data[ty];
-
-                for (tx = 0 ; tx < target.width && (ok || tx == 0) ; tx++)
-                {
-                    target_pixel = &(target_row[tx * target.colors]);
-
-                    snapshot_pixel = (uchar*)&(snapshot->data[
-                                        snapshot->bytes_per_line * (y+ty) +
-                                        snapshot->bits_per_pixel * (x+tx) / NBBY
-                                     ]);
-
-                    if ((target_has_alpha && target_pixel[3] < 255) ||
-                        (snapshot_pixel[2] == target_pixel[0] &&
-                         snapshot_pixel[1] == target_pixel[1] &&
-                         snapshot_pixel[0] == target_pixel[2])
-                    ) {
-                        ok++;
-
-                        if (ok == target_amount_of_pixels) {
-                            matches++;
-
-                            if (!optJustScan) {
-                                aim(display, &window, x, y,
-                                    x + target.width, y + target.height);
-
-                                /* small delay before the click */
-                                msleep((optRandom) ? randr(99, 399) : 30);
-
-                                /* simulate a left mouse button click */
-                                for (uchar c = optClicksPerMatch ; c ; c--) {
-                                    click(display, Button1);
-                                }
-
-                                /* small delay after the click */
-                                msleep((optRandom) ? randr(99, 399) : 30);
-                            }
-
-                            if (optOneMatch) {
-                                /* break out of the topmost loop */
-                                y = snapshot->height - target.height;
-                            }
-                        }
-                    } else {
-                        ok = 0;
-                    }
-                }
+    if (requested && requested[0] != '\0') {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(candidates[i]->name, requested) == 0) {
+                return candidates[i];
             }
         }
+        fprintf(stderr, "%s: unknown or unsupported backend '%s' (available:",
+                progname, requested);
+        for (size_t i = 0; i < count; i++) {
+            fprintf(stderr, " %s", candidates[i]->name);
+        }
+        fprintf(stderr, ")\n");
+        return NULL;
     }
 
-    if (matches) {
-        res = matches;
+    for (size_t i = 0; i < count; i++) {
+        if (candidates[i]->available && candidates[i]->available()) {
+            return candidates[i];
+        }
     }
 
-free_image_data_and_exit:
-    for (uint j = 0 ; j < target.height ; j++) {
-        free(target.image_data[j]);
+    if (count > 0) {
+        return candidates[0];
     }
-    free(target.image_data);
-free_read_struct_and_exit:
-    png_destroy_read_struct(&target.png_ptr, &target.info_ptr, NULL);
-fclose_and_exit:
-    fclose(file_ptr);
-exit:
+
+    fprintf(stderr, "%s: no display backend compiled in\n", progname);
+    return NULL;
+}
+
+static void print_usage(FILE *stream)
+{
+    fprintf(stream,
+"Usage: %s [options] path/to/target1.png [path/to/target2.png [...]]\n"
+"\n"
+"  -s            scan only, do not perform any clicks\n"
+"  -k            do not return the cursor to its original position\n"
+"  -r            randomize delays and coordinates\n"
+"  -o            exit after the first match\n"
+"  -f            capture a fresh screenshot before each target file\n"
+"  -a            allow overlapping matches (disable overlap deduplication)\n"
+"  -c <count>    set the amount of clicks done per matching area (1-255)\n"
+"  -b <button>   mouse button to click: 1=left (default), 2=middle, 3=right\n"
+"  -t <0-255>    per-channel RGB matching tolerance (default: 0 = exact)\n"
+"  -W <seconds>  wait/poll up to N seconds until a match appears\n"
+"  -w <ID>       target a specific window by its platform ID (X11/macOS/Win32)\n"
+"  -B <backend>  force a specific display backend (e.g. x11, wayland, macos, win32)\n"
+"  -V            verbose output (print match coordinates to stderr)\n"
+"  -v            output version information and exit\n"
+"  -h            display this help message and exit\n"
+"\n"
+"Exit status:\n"
+"  0  one or more matches found\n"
+"  1  no matches found\n"
+"  2  an error occurred\n\n",
+            progname);
+}
+
+static int parse_u64_arg(const char *arg, uint64_t *out)
+{
+    char *endptr = NULL;
+    unsigned long long val;
+
+    if (!arg || *arg == '\0' || *arg == '-') {
+        return -1;
+    }
+    errno = 0;
+    val = strtoull(arg, &endptr, 0);
+    if (errno != 0 || endptr == arg || *endptr != '\0') {
+        return -1;
+    }
+    *out = (uint64_t)val;
+    return 0;
+}
+
+static int seek_and_click(const char *filename, const SHImage *target,
+                          SHBackend *backend, const SHImage *snapshot,
+                          const SHOptions *opts)
+{
+    SHMatchList matches;
+    int res;
+
+    if (sh_find_matches(snapshot, target, (int)opts->tolerance,
+                        opts->one_match, opts->allow_overlap, &matches) != 0) {
+        fprintf(stderr, "%s: out of memory recording matches for '%s'\n",
+                progname, sh_path_basename(filename));
+        return -1;
+    }
+
+    for (size_t i = 0; i < matches.count; i++) {
+        const SHMatchRect *r = &matches.items[i];
+
+        if (opts->verbose) {
+            fprintf(stderr, "%s: matched '%s' at (%u, %u) [%ux%u]\n",
+                    progname, sh_path_basename(filename),
+                    r->x, r->y, r->width, r->height);
+        }
+
+        if (!opts->just_scan) {
+            int x1 = (int)r->x;
+            int y1 = (int)r->y;
+            int x2 = (int)(r->x + r->width - 1U);
+            int y2 = (int)(r->y + r->height - 1U);
+            int dest_x = opts->random ? sh_randr(x1, x2) : (x1 + (x2 - x1) / 2);
+            int dest_y = opts->random ? sh_randr(y1, y2) : (y1 + (y2 - y1) / 2);
+
+            if (backend->move(backend, dest_x, dest_y) != 0) {
+                sh_match_list_free(&matches);
+                return -1;
+            }
+
+            /* small delay before the click */
+            sh_msleep(opts->random ? (unsigned int)sh_randr(99, 399) : 30U);
+
+            for (unsigned int c = opts->clicks_per_match; c > 0; c--) {
+                unsigned int hold_ms = opts->random
+                    ? (unsigned int)sh_randr(221, 299)
+                    : 230U;
+                if (backend->click(backend, opts->button, hold_ms) != 0) {
+                    sh_match_list_free(&matches);
+                    return -1;
+                }
+                if (c > 1) {
+                    sh_msleep(opts->random ? (unsigned int)sh_randr(40, 110) : 50U);
+                }
+            }
+
+            /* small delay after the click */
+            sh_msleep(opts->random ? (unsigned int)sh_randr(99, 399) : 30U);
+        }
+    }
+
+    res = (matches.count > (size_t)INT_MAX) ? INT_MAX : (int)matches.count;
+    sh_match_list_free(&matches);
     return res;
 }
 
-void print_usage()
+/* Minimal portable option parser (avoids POSIX getopt dependency on MSVC) */
+static int parse_args(int argc, char **argv, SHOptions *opts,
+                      int *first_file_idx, int *early_exit_code)
 {
-    fprintf(stderr,
-"Usage: %s [options] path/to/target1.png [path/to/target2.png [...]]\n"
-"\n"
-"  -s          scan only, do not perform any clicks\n"
-"  -k          do not return the cursor to its original position\n"
-"  -r          randomize delays and coordinates\n"
-"  -o          exit after the first match\n"
-"  -c <count>  set the amount of clicks done per matching area\n"
-"  -w <ID>     target a specific X11 window by its ID\n"
-"  -v          output version information and exit\n"
-"  -h          display this help message and exit\n"
-"\n\n",
-            progname);
+    int i = 1;
+
+    *early_exit_code = -1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--") == 0) {
+            i++;
+            break;
+        }
+        for (size_t j = 1; arg[j] != '\0'; j++) {
+            char opt = arg[j];
+            const char *optval = NULL;
+            int needs_val = (opt == 'w' || opt == 'c' || opt == 'b' ||
+                             opt == 't' || opt == 'W' || opt == 'B');
+            if (needs_val) {
+                if (arg[j + 1] != '\0') {
+                    optval = &arg[j + 1];
+                } else if (i + 1 < argc) {
+                    optval = argv[++i];
+                } else {
+                    fprintf(stderr, "%s: option '-%c' requires an argument\n",
+                            progname, opt);
+                    fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+                    return -1;
+                }
+            }
+
+            switch (opt) {
+                case 's': opts->just_scan = 1; break;
+                case 'o': opts->one_match = 1; break;
+                case 'k': opts->keep_position = 1; break;
+                case 'r': opts->random = 1; break;
+                case 'f': opts->fresh_snapshot = 1; break;
+                case 'a': opts->allow_overlap = 1; break;
+                case 'V': opts->verbose = 1; break;
+
+                case 'w': {
+                    uint64_t parsed = 0;
+                    if (parse_u64_arg(optval, &parsed) != 0 || parsed == 0) {
+                        fprintf(stderr, "%s: invalid window ID '%s'\n",
+                                progname, optval);
+                        return -1;
+                    }
+                    opts->window_id = parsed;
+                    break;
+                }
+                case 'c': {
+                    uint64_t parsed = 0;
+                    if (parse_u64_arg(optval, &parsed) != 0 ||
+                        parsed < 1 || parsed > 255) {
+                        fprintf(stderr, "%s: invalid click count '%s' (expected 1-255)\n",
+                                progname, optval);
+                        return -1;
+                    }
+                    opts->clicks_per_match = (unsigned int)parsed;
+                    break;
+                }
+                case 'b': {
+                    uint64_t parsed = 0;
+                    if (parse_u64_arg(optval, &parsed) != 0 ||
+                        parsed < 1 || parsed > 3) {
+                        fprintf(stderr, "%s: invalid mouse button '%s' (expected 1-3)\n",
+                                progname, optval);
+                        return -1;
+                    }
+                    opts->button = (SHButton)parsed;
+                    break;
+                }
+                case 't': {
+                    uint64_t parsed = 0;
+                    if (parse_u64_arg(optval, &parsed) != 0 || parsed > 255) {
+                        fprintf(stderr, "%s: invalid tolerance '%s' (expected 0-255)\n",
+                                progname, optval);
+                        return -1;
+                    }
+                    opts->tolerance = (unsigned int)parsed;
+                    break;
+                }
+                case 'W': {
+                    uint64_t parsed = 0;
+                    if (parse_u64_arg(optval, &parsed) != 0) {
+                        fprintf(stderr, "%s: invalid wait duration '%s'\n",
+                                progname, optval);
+                        return -1;
+                    }
+                    opts->wait_seconds = (unsigned long)parsed;
+                    break;
+                }
+                case 'B':
+                    opts->backend_name = optval;
+                    break;
+                case 'v':
+                    printf("%s %s\n", sh_path_basename(progname), SCREENHUNTER_VERSION);
+                    *early_exit_code = SH_EXIT_MATCH;
+                    return 0;
+                case 'h':
+                    print_usage(stdout);
+                    *early_exit_code = SH_EXIT_MATCH;
+                    return 0;
+                default:
+                    fprintf(stderr, "%s: invalid option -- '%c'\n", progname, opt);
+                    fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+                    return -1;
+            }
+
+            if (needs_val) {
+                break;
+            }
+        }
+        i++;
+    }
+
+    *first_file_idx = i;
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
-    int opt, ret, res = EXIT_FAILURE;
-    ulong win_id = 0;
-    int root_x, root_y, win_x, win_y;
-    uint mask;
-    char cursorMoved = 0;
+    SHOptions opts;
+    SHBackend *backend = NULL;
+    SHImage snapshot;
+    SHImage *targets = NULL;
+    size_t target_count = 0;
+    int first_file = 1;
+    int early_exit = -1;
+    int res = SH_EXIT_NO_MATCH;
+    int cursor_moved = 0;
+    uint64_t deadline_ms = 0;
 
-    progname = argv[0];
+    memset(&opts, 0, sizeof(opts));
+    memset(&snapshot, 0, sizeof(snapshot));
+    opts.clicks_per_match = 1;
+    opts.button = SH_BUTTON_LEFT;
+
+    if (argc > 0 && argv[0]) {
+        progname = argv[0];
+    }
 
     if (argc < 2) {
         fprintf(stderr, "%s: missing file operand\n", progname);
-        printf("Try '%s -h' for more information.\n", progname);
-        goto exit;
+        fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+        return SH_EXIT_ERROR;
     }
 
-    while ((opt = getopt(argc, argv, "sokrw:c:vh")) != -1)
-    {
-        switch (opt)
-        {
-            case 's': optJustScan++; break;
-            case 'o': optOneMatch++; break;
-            case 'k': optKeepPosition++; break;
-            case 'r': optRandom++; break;
+    if (parse_args(argc, argv, &opts, &first_file, &early_exit) != 0) {
+        return SH_EXIT_ERROR;
+    }
+    if (early_exit >= 0) {
+        return early_exit;
+    }
 
-            case 'w': win_id = (unsigned)strtol(optarg, NULL, 0); break;
-            case 'c': optClicksPerMatch = (unsigned)atoi(optarg); break;
+    if (first_file >= argc) {
+        fprintf(stderr, "%s: input file required\n", progname);
+        fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+        return SH_EXIT_ERROR;
+    }
 
-            case 'v':
-                printf("%s %s\n", basename(progname), SCREENHUNTER_VERSION);
-                goto exit;
-            case 'h':
-                print_usage();
-                goto exit;
+    target_count = (size_t)(argc - first_file);
+    targets = calloc(target_count, sizeof(SHImage));
+    if (!targets) {
+        fprintf(stderr, "%s: out of memory\n", progname);
+        return SH_EXIT_ERROR;
+    }
 
-            case '?':
-                printf("Try '%s -h' for more information.\n", progname);
-                goto exit;
+    /* Preload all target PNGs once */
+    for (size_t i = 0; i < target_count; i++) {
+        if (sh_load_png(argv[first_file + (int)i], opts.verbose,
+                        progname, &targets[i]) != 0) {
+            res = SH_EXIT_ERROR;
+            goto cleanup_targets;
         }
     }
 
-    Display *display = XOpenDisplay(0);
-
-    if (!display) {
-        fprintf(stderr, "%s: unable to open display :%d\n", progname, 0);
-        goto free_display_and_exit;
+    backend = select_backend(opts.backend_name);
+    if (!backend) {
+        res = SH_EXIT_ERROR;
+        goto cleanup_targets;
+    }
+    if (opts.verbose) {
+        fprintf(stderr, "%s: using backend '%s'\n", progname, backend->name);
     }
 
-    Window window = (win_id) ? win_id : DefaultRootWindow(display);
-    Window root, child;
-    XWindowAttributes windowAttrs;
-    XGetWindowAttributes(display, window, &windowAttrs);
-    XImage *snapshot = XGetImage(display, window, 0, 0,
-                           windowAttrs.width, windowAttrs.height,
-                           AllPlanes, ZPixmap);
-
-    /* Remember the initial cursor position */
-    XQueryPointer(display, window, &root, &child,
-                  &root_x, &root_y, &win_x, &win_y, &mask);
-
-    if (optRandom) {
-        srand(time(NULL));
+    if (backend->init(backend, &opts, progname) != 0) {
+        res = SH_EXIT_ERROR;
+        goto cleanup_targets;
     }
 
-    if (optind < argc) {
-        do {
-            ret = seek_and_click(argv[optind], display, window, snapshot);
+    if (opts.random) {
+        sh_seed_rng();
+    }
+    if (opts.wait_seconds > 0) {
+        deadline_ms = sh_monotonic_ms() + (uint64_t)opts.wait_seconds * 1000ULL;
+    }
 
-            /* Set status to failure if unable to read any of target images */
-            if (ret < 0) {
-                res = EXIT_FAILURE;
-                break;
-            } else if (ret > 0) {
-                res = EXIT_SUCCESS;
+    for (;;) {
+        if (backend->capture(backend, &snapshot) != 0) {
+            res = SH_EXIT_ERROR;
+            goto cleanup_backend;
+        }
 
-                if (!optJustScan) {
-                    cursorMoved = 1;
+        for (size_t i = 0; i < target_count; i++) {
+            int ret;
+
+            if (i > 0 && opts.fresh_snapshot) {
+                if (backend->capture(backend, &snapshot) != 0) {
+                    res = SH_EXIT_ERROR;
+                    goto cleanup_backend;
                 }
+            }
 
-                if (optOneMatch) {
-                    /* Do not proceed with the rest of target files (if any) */
+            ret = seek_and_click(argv[first_file + (int)i], &targets[i],
+                                 backend, &snapshot, &opts);
+            if (ret < 0) {
+                res = SH_EXIT_ERROR;
+                goto cleanup_backend;
+            } else if (ret > 0) {
+                res = SH_EXIT_MATCH;
+                if (!opts.just_scan) {
+                    cursor_moved = 1;
+                }
+                if (opts.one_match) {
                     break;
                 }
             }
-        } while (++optind < argc);
-
-        if (cursorMoved && !optKeepPosition) {
-            /* Return cursor to its original position */
-            aim(display, &window, win_x, win_y, win_x, win_y);
         }
-    } else {
-        fprintf(stderr, "%s: input file required\n", progname);
-        print_usage();
+
+        if (res == SH_EXIT_MATCH || opts.wait_seconds == 0 ||
+            sh_monotonic_ms() >= deadline_ms) {
+            break;
+        }
+        sh_msleep(200U);
     }
 
-//free_everything_and_exit:
-    XFree(snapshot);
-free_display_and_exit:
-    XFlush(display);
-    XCloseDisplay(display);
-exit:
+    if (cursor_moved && !opts.keep_position && backend->restore_cursor) {
+        backend->restore_cursor(backend);
+    }
+
+cleanup_backend:
+    sh_image_free(&snapshot);
+    backend->shutdown(backend);
+cleanup_targets:
+    for (size_t i = 0; i < target_count; i++) {
+        sh_image_free(&targets[i]);
+    }
+    free(targets);
     return res;
 }
