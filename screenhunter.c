@@ -11,8 +11,12 @@
 #include <X11/extensions/XTest.h>
 #include <png.h>
 
-#define SCREENHUNTER_VERSION "0.8.2"
+#define SCREENHUNTER_VERSION "0.9.0"
 #define SCREENHUNTER_VERBOSE 0
+
+#define SH_EXIT_MATCH    0
+#define SH_EXIT_NO_MATCH 1
+#define SH_EXIT_ERROR    2
 
 typedef unsigned char uchar;
 typedef unsigned int uint;
@@ -354,26 +358,47 @@ exit:
     return res;
 }
 
-void print_usage(void)
+static void print_usage(FILE *stream)
 {
-    fprintf(stderr,
+    fprintf(stream,
 "Usage: %s [options] path/to/target1.png [path/to/target2.png [...]]\n"
 "\n"
 "  -s          scan only, do not perform any clicks\n"
 "  -k          do not return the cursor to its original position\n"
 "  -r          randomize delays and coordinates\n"
 "  -o          exit after the first match\n"
-"  -c <count>  set the amount of clicks done per matching area\n"
+"  -c <count>  set the amount of clicks done per matching area (1-255)\n"
 "  -w <ID>     target a specific X11 window by its ID\n"
 "  -v          output version information and exit\n"
 "  -h          display this help message and exit\n"
-"\n\n",
+"\n"
+"Exit status:\n"
+"  0  one or more matches found\n"
+"  1  no matches found\n"
+"  2  an error occurred\n\n",
             progname);
+}
+
+static int parse_ulong_arg(const char *arg, unsigned long *out)
+{
+    char *endptr = NULL;
+    unsigned long val;
+
+    if (!arg || *arg == '\0' || *arg == '-') {
+        return -1;
+    }
+    errno = 0;
+    val = strtoul(arg, &endptr, 0);
+    if (errno != 0 || endptr == arg || *endptr != '\0') {
+        return -1;
+    }
+    *out = val;
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
-    int opt, ret, res = EXIT_FAILURE;
+    int opt, ret, res = SH_EXIT_NO_MATCH;
     ulong win_id = 0;
     int root_x = 0, root_y = 0, win_x = 0, win_y = 0;
     uint mask = 0;
@@ -389,7 +414,8 @@ int main(int argc, char **argv)
 
     if (argc < 2) {
         fprintf(stderr, "%s: missing file operand\n", progname);
-        printf("Try '%s -h' for more information.\n", progname);
+        fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+        res = SH_EXIT_ERROR;
         goto exit;
     }
 
@@ -400,26 +426,58 @@ int main(int argc, char **argv)
             case 'k': optKeepPosition = 1; break;
             case 'r': optRandom = 1; break;
 
-            case 'w': win_id = (ulong)strtoul(optarg, NULL, 0); break;
-            case 'c': optClicksPerMatch = (uchar)atoi(optarg); break;
+            case 'w': {
+                unsigned long parsed = 0;
+                if (parse_ulong_arg(optarg, &parsed) != 0 || parsed == 0) {
+                    fprintf(stderr, "%s: invalid window ID '%s'\n",
+                            progname, optarg);
+                    res = SH_EXIT_ERROR;
+                    goto exit;
+                }
+                win_id = parsed;
+                break;
+            }
+            case 'c': {
+                unsigned long parsed = 0;
+                if (parse_ulong_arg(optarg, &parsed) != 0 ||
+                    parsed < 1 || parsed > 255) {
+                    fprintf(stderr, "%s: invalid click count '%s' (expected 1-255)\n",
+                            progname, optarg);
+                    res = SH_EXIT_ERROR;
+                    goto exit;
+                }
+                optClicksPerMatch = (uchar)parsed;
+                break;
+            }
 
             case 'v':
                 printf("%s %s\n", path_basename(progname), SCREENHUNTER_VERSION);
+                res = SH_EXIT_MATCH;
                 goto exit;
             case 'h':
-                print_usage();
+                print_usage(stdout);
+                res = SH_EXIT_MATCH;
                 goto exit;
 
             case '?':
-                printf("Try '%s -h' for more information.\n", progname);
+                fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+                res = SH_EXIT_ERROR;
                 goto exit;
         }
+    }
+
+    if (optind >= argc) {
+        fprintf(stderr, "%s: input file required\n", progname);
+        fprintf(stderr, "Try '%s -h' for more information.\n", progname);
+        res = SH_EXIT_ERROR;
+        goto exit;
     }
 
     display = XOpenDisplay(NULL);
     if (!display) {
         fprintf(stderr, "%s: unable to open display '%s'\n",
                 progname, XDisplayName(NULL));
+        res = SH_EXIT_ERROR;
         goto exit;
     }
 
@@ -428,6 +486,7 @@ int main(int argc, char **argv)
                              &xtest_major, &xtest_minor)) {
         fprintf(stderr, "%s: XTest extension is not available on this display\n",
                 progname);
+        res = SH_EXIT_ERROR;
         goto free_display_and_exit;
     }
 
@@ -438,6 +497,7 @@ int main(int argc, char **argv)
     if (!XGetWindowAttributes(display, window, &windowAttrs) || x11_error_occurred) {
         fprintf(stderr, "%s: unable to inspect window 0x%lx (X11 error %d)\n",
                 progname, (unsigned long)window, x11_error_code);
+        res = SH_EXIT_ERROR;
         goto free_display_and_exit;
     }
 
@@ -450,6 +510,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: unable to capture image for window 0x%lx "
                         "(window may be unmapped or partially off-screen, X11 error %d)\n",
                 progname, (unsigned long)window, x11_error_code);
+        res = SH_EXIT_ERROR;
         goto free_everything_and_exit;
     }
 
@@ -461,37 +522,32 @@ int main(int argc, char **argv)
         seed_rng();
     }
 
-    if (optind < argc) {
-        do {
-            ret = seek_and_click(argv[optind], display, window, snapshot);
+    do {
+        ret = seek_and_click(argv[optind], display, window, snapshot);
 
-            /* Set status to failure if unable to read any of target images */
-            if (ret < 0) {
-                res = EXIT_FAILURE;
-                break;
-            } else if (ret > 0) {
-                res = EXIT_SUCCESS;
+        /* Set status to error if unable to read any of target images */
+        if (ret < 0) {
+            res = SH_EXIT_ERROR;
+            break;
+        } else if (ret > 0) {
+            res = SH_EXIT_MATCH;
 
-                if (!optJustScan) {
-                    cursorMoved = 1;
-                }
-
-                if (optOneMatch) {
-                    /* Do not proceed with the rest of target files (if any) */
-                    break;
-                }
+            if (!optJustScan) {
+                cursorMoved = 1;
             }
-        } while (++optind < argc);
 
-        if (cursorMoved && !optKeepPosition && have_initial_pointer) {
-            /* Return cursor to its original position on the root window */
-            Window restore_win = (root != None) ? root : DefaultRootWindow(display);
-            XWarpPointer(display, None, restore_win, 0, 0, 0, 0, root_x, root_y);
-            XFlush(display);
+            if (optOneMatch) {
+                /* Do not proceed with the rest of target files (if any) */
+                break;
+            }
         }
-    } else {
-        fprintf(stderr, "%s: input file required\n", progname);
-        print_usage();
+    } while (++optind < argc);
+
+    if (cursorMoved && !optKeepPosition && have_initial_pointer) {
+        /* Return cursor to its original position on the root window */
+        Window restore_win = (root != None) ? root : DefaultRootWindow(display);
+        XWarpPointer(display, None, restore_win, 0, 0, 0, 0, root_x, root_y);
+        XFlush(display);
     }
 
 free_everything_and_exit:
