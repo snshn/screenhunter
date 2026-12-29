@@ -13,7 +13,6 @@
 #include <png.h>
 
 #define SCREENHUNTER_VERSION "0.9.0"
-#define SCREENHUNTER_VERBOSE 0
 
 #define SH_EXIT_MATCH    0
 #define SH_EXIT_NO_MATCH 1
@@ -31,6 +30,19 @@ typedef struct {
     uint8_t *pixels; /* contiguous RGBA8, 4 bytes per pixel */
 } Image;
 
+typedef struct {
+    uint x;
+    uint y;
+    uint width;
+    uint height;
+} MatchRect;
+
+typedef struct {
+    MatchRect *items;
+    size_t count;
+    size_t capacity;
+} MatchList;
+
 /* Executable name */
 char *progname;
 
@@ -39,7 +51,13 @@ uchar optJustScan = 0;
 uchar optOneMatch = 0;
 uchar optKeepPosition = 0;
 uchar optRandom = 0;
+uchar optVerbose = 0;
+uchar optFreshSnapshot = 0;
+uchar optAllowOverlap = 0;
 uchar optClicksPerMatch = 1;
+uchar optTolerance = 0;
+ushort optButton = Button1;
+ulong optWaitSeconds = 0;
 
 static int x11_error_occurred = 0;
 static int x11_error_code = 0;
@@ -73,6 +91,38 @@ static void image_free(Image *img)
     img->width = 0;
     img->height = 0;
     img->has_alpha = 0;
+}
+
+static void match_list_free(MatchList *list)
+{
+    if (!list) {
+        return;
+    }
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+static int match_list_push(MatchList *list, MatchRect rect)
+{
+    if (list->count == list->capacity) {
+        size_t new_cap = list->capacity ? list->capacity * 2U : 16U;
+        MatchRect *grown = realloc(list->items, new_cap * sizeof(MatchRect));
+        if (!grown) {
+            return -1;
+        }
+        list->items = grown;
+        list->capacity = new_cap;
+    }
+    list->items[list->count++] = rect;
+    return 0;
+}
+
+static int rects_overlap(const MatchRect *a, uint bx, uint by, uint bw, uint bh)
+{
+    return (a->x < bx + bw) && (bx < a->x + a->width) &&
+           (a->y < by + bh) && (by < a->y + a->height);
 }
 
 static void mask_info(unsigned long mask, unsigned int *shift, unsigned long *max_val)
@@ -166,6 +216,44 @@ static int ximage_to_rgba(XImage *ximg, Image *out)
             dst[3] = 255;
             dst += 4;
         }
+    }
+    return 0;
+}
+
+static int capture_x11_window(Display *display, Window window, Image *out)
+{
+    XWindowAttributes attrs;
+    XImage *ximg = NULL;
+    int rc;
+
+    image_free(out);
+    x11_error_occurred = 0;
+    if (!XGetWindowAttributes(display, window, &attrs) || x11_error_occurred) {
+        fprintf(stderr, "%s: unable to inspect window 0x%lx (X11 error %d)\n",
+                progname, (unsigned long)window, x11_error_code);
+        return -1;
+    }
+
+    x11_error_occurred = 0;
+    ximg = XGetImage(display, window, 0, 0,
+                     (unsigned int)attrs.width,
+                     (unsigned int)attrs.height,
+                     AllPlanes, ZPixmap);
+    if (!ximg || x11_error_occurred) {
+        fprintf(stderr, "%s: unable to capture image for window 0x%lx "
+                        "(window may be unmapped or partially off-screen, X11 error %d)\n",
+                progname, (unsigned long)window, x11_error_code);
+        if (ximg) {
+            XDestroyImage(ximg);
+        }
+        return -1;
+    }
+
+    rc = ximage_to_rgba(ximg, out);
+    XDestroyImage(ximg);
+    if (rc != 0) {
+        fprintf(stderr, "%s: failed to decode captured X11 image\n", progname);
+        return -1;
     }
     return 0;
 }
@@ -267,9 +355,9 @@ static int load_png_rgba(const char *filename, Image *out)
         goto fail;
     }
 
-    if (had_alpha && SCREENHUNTER_VERBOSE) {
-        fprintf(stderr, "%s: file '%s' has an alpha channel, "
-                        "all non-opaque pixels will be treated as positive matches\n",
+    if (had_alpha && optVerbose) {
+        fprintf(stderr, "%s: file '%s' has an alpha channel; "
+                        "non-opaque pixels will be treated as wildcards\n",
                 progname, base);
     }
 
@@ -307,6 +395,135 @@ fail:
         fclose(file_ptr);
     }
     return -1;
+}
+
+static inline int pixel_matches(const uint8_t *sp, const uint8_t *tp, int tol)
+{
+    if (tol == 0) {
+        return sp[0] == tp[0] && sp[1] == tp[1] && sp[2] == tp[2];
+    }
+    return abs((int)sp[0] - (int)tp[0]) <= tol &&
+           abs((int)sp[1] - (int)tp[1]) <= tol &&
+           abs((int)sp[2] - (int)tp[2]) <= tol;
+}
+
+static int find_anchor_pixel(const Image *target, uint *ax, uint *ay)
+{
+    size_t stride = (size_t)target->width * 4U;
+
+    for (uint y = 0; y < target->height; y++) {
+        const uint8_t *row = target->pixels + (size_t)y * stride;
+        for (uint x = 0; x < target->width; x++) {
+            if (!target->has_alpha || row[(size_t)x * 4U + 3U] == 255) {
+                *ax = x;
+                *ay = y;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int match_at(const Image *snapshot, const Image *target,
+                    uint x, uint y, int tol)
+{
+    size_t snap_stride = (size_t)snapshot->width * 4U;
+    size_t tgt_stride = (size_t)target->width * 4U;
+
+    for (uint ty = 0; ty < target->height; ty++) {
+        const uint8_t *trow = target->pixels + (size_t)ty * tgt_stride;
+        const uint8_t *srow = snapshot->pixels +
+                              (size_t)(y + ty) * snap_stride +
+                              (size_t)x * 4U;
+
+        for (uint tx = 0; tx < target->width; tx++) {
+            const uint8_t *tp = trow + (size_t)tx * 4U;
+            if (target->has_alpha && tp[3] < 255) {
+                continue;
+            }
+            if (!pixel_matches(srow + (size_t)tx * 4U, tp, tol)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int find_matches(const Image *snapshot, const Image *target,
+                        int tolerance, int one_match, int allow_overlap,
+                        MatchList *out)
+{
+    uint max_x, max_y;
+    uint anchor_x = 0, anchor_y = 0;
+    int has_anchor;
+    size_t snap_stride;
+    const uint8_t *anchor_px = NULL;
+
+    memset(out, 0, sizeof(*out));
+    if (target->width == 0 || target->height == 0 ||
+        target->width > snapshot->width || target->height > snapshot->height) {
+        return 0;
+    }
+
+    max_x = snapshot->width - target->width;
+    max_y = snapshot->height - target->height;
+    snap_stride = (size_t)snapshot->width * 4U;
+    has_anchor = find_anchor_pixel(target, &anchor_x, &anchor_y);
+    if (has_anchor) {
+        anchor_px = target->pixels +
+                    ((size_t)anchor_y * (size_t)target->width + (size_t)anchor_x) * 4U;
+    }
+
+    for (uint y = 0; y <= max_y; y++) {
+        const uint8_t *anchor_row = has_anchor
+            ? snapshot->pixels + (size_t)(y + anchor_y) * snap_stride
+            : NULL;
+
+        for (uint x = 0; x <= max_x; x++) {
+            if (has_anchor) {
+                const uint8_t *sp = anchor_row + (size_t)(x + anchor_x) * 4U;
+                if (!pixel_matches(sp, anchor_px, tolerance)) {
+                    continue;
+                }
+            }
+
+            if (!allow_overlap && out->count > 0) {
+                int overlapped = 0;
+                for (size_t i = 0; i < out->count; i++) {
+                    if (rects_overlap(&out->items[i], x, y,
+                                      target->width, target->height)) {
+                        overlapped = 1;
+                        break;
+                    }
+                }
+                if (overlapped) {
+                    continue;
+                }
+            }
+
+            if (match_at(snapshot, target, x, y, tolerance)) {
+                MatchRect rect = { x, y, target->width, target->height };
+                if (match_list_push(out, rect) != 0) {
+                    match_list_free(out);
+                    return -1;
+                }
+                if (one_match) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return (uint64_t)time(NULL) * 1000ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 void msleep(const uint milliseconds)
@@ -368,90 +585,52 @@ void click(Display *display, const ushort button)
     XFlush(display);
 }
 
-int seek_and_click(const char *filename, Display *display,
-                   Window window, const Image *snapshot)
+static int seek_and_click(const char *filename, const Image *target,
+                          Display *display, Window window,
+                          const Image *snapshot)
 {
-    Image target;
-    int res = 0;
+    MatchList matches;
+    int res;
 
-    if (load_png_rgba(filename, &target) != 0) {
+    if (find_matches(snapshot, target, (int)optTolerance,
+                     optOneMatch, optAllowOverlap, &matches) != 0) {
+        fprintf(stderr, "%s: out of memory recording matches for '%s'\n",
+                progname, path_basename(filename));
         return -1;
     }
 
-    if (target.width > snapshot->width || target.height > snapshot->height) {
-        image_free(&target);
-        return 0;
-    }
+    for (size_t i = 0; i < matches.count; i++) {
+        const MatchRect *r = &matches.items[i];
 
-    {
-        uint max_y = snapshot->height - target.height;
-        uint max_x = snapshot->width - target.width;
-        size_t snap_stride = (size_t)snapshot->width * 4U;
-        size_t tgt_stride = (size_t)target.width * 4U;
-        ulong matches = 0;
+        if (optVerbose) {
+            fprintf(stderr, "%s: matched '%s' at (%u, %u) [%ux%u]\n",
+                    progname, path_basename(filename),
+                    r->x, r->y, r->width, r->height);
+        }
 
-        for (uint y = 0; y <= max_y; y++) {
-            for (uint x = 0; x <= max_x; x++) {
-                int matched = 1;
+        if (!optJustScan) {
+            aim(display, window,
+                (int)r->x, (int)r->y,
+                (int)(r->x + r->width - 1),
+                (int)(r->y + r->height - 1));
 
-                for (uint ty = 0; ty < target.height && matched; ty++) {
-                    const uint8_t *trow = target.pixels + (size_t)ty * tgt_stride;
-                    const uint8_t *srow = snapshot->pixels +
-                                          (size_t)(y + ty) * snap_stride +
-                                          (size_t)x * 4U;
+            /* small delay before the click */
+            msleep((optRandom) ? (uint)randr(99, 399) : 30U);
 
-                    for (uint tx = 0; tx < target.width; tx++) {
-                        const uint8_t *tp = trow + (size_t)tx * 4U;
-                        const uint8_t *sp = srow + (size_t)tx * 4U;
-
-                        if (target.has_alpha && tp[3] < 255) {
-                            continue;
-                        }
-                        if (sp[0] != tp[0] || sp[1] != tp[1] || sp[2] != tp[2]) {
-                            matched = 0;
-                            break;
-                        }
-                    }
-                }
-
-                if (matched) {
-                    matches++;
-
-                    if (!optJustScan) {
-                        aim(display, window,
-                            (int)x, (int)y,
-                            (int)(x + target.width - 1),
-                            (int)(y + target.height - 1));
-
-                        /* small delay before the click */
-                        msleep((optRandom) ? (uint)randr(99, 399) : 30U);
-
-                        /* simulate a left mouse button click */
-                        for (uchar c = optClicksPerMatch; c; c--) {
-                            click(display, Button1);
-                            if (c > 1) {
-                                msleep((optRandom) ? (uint)randr(40, 110) : 50U);
-                            }
-                        }
-
-                        /* small delay after the click */
-                        msleep((optRandom) ? (uint)randr(99, 399) : 30U);
-                    }
-
-                    if (optOneMatch) {
-                        goto done_scanning;
-                    }
+            for (uchar c = optClicksPerMatch; c; c--) {
+                click(display, optButton);
+                if (c > 1) {
+                    msleep((optRandom) ? (uint)randr(40, 110) : 50U);
                 }
             }
-        }
 
-done_scanning:
-        if (matches) {
-            res = (matches > (ulong)INT_MAX) ? INT_MAX : (int)matches;
+            /* small delay after the click */
+            msleep((optRandom) ? (uint)randr(99, 399) : 30U);
         }
     }
 
-    image_free(&target);
+    res = (matches.count > (size_t)INT_MAX) ? INT_MAX : (int)matches.count;
+    match_list_free(&matches);
     return res;
 }
 
@@ -460,14 +639,20 @@ static void print_usage(FILE *stream)
     fprintf(stream,
 "Usage: %s [options] path/to/target1.png [path/to/target2.png [...]]\n"
 "\n"
-"  -s          scan only, do not perform any clicks\n"
-"  -k          do not return the cursor to its original position\n"
-"  -r          randomize delays and coordinates\n"
-"  -o          exit after the first match\n"
-"  -c <count>  set the amount of clicks done per matching area (1-255)\n"
-"  -w <ID>     target a specific X11 window by its ID\n"
-"  -v          output version information and exit\n"
-"  -h          display this help message and exit\n"
+"  -s            scan only, do not perform any clicks\n"
+"  -k            do not return the cursor to its original position\n"
+"  -r            randomize delays and coordinates\n"
+"  -o            exit after the first match\n"
+"  -f            capture a fresh screenshot before each target file\n"
+"  -a            allow overlapping matches (disable overlap deduplication)\n"
+"  -c <count>    set the amount of clicks done per matching area (1-255)\n"
+"  -b <button>   mouse button to click: 1=left (default), 2=middle, 3=right\n"
+"  -t <0-255>    per-channel RGB matching tolerance (default: 0 = exact)\n"
+"  -W <seconds>  wait/poll up to N seconds until a match appears\n"
+"  -w <ID>       target a specific X11 window by its ID\n"
+"  -V            verbose output (print match coordinates to stderr)\n"
+"  -v            output version information and exit\n"
+"  -h            display this help message and exit\n"
 "\n"
 "Exit status:\n"
 "  0  one or more matches found\n"
@@ -502,11 +687,12 @@ int main(int argc, char **argv)
     char cursorMoved = 0;
     Bool have_initial_pointer = False;
     Display *display = NULL;
-    XImage *xsnapshot = NULL;
     Image snapshot;
+    Image *targets = NULL;
+    size_t target_count = 0;
     Window window, root = None, child = None;
-    XWindowAttributes windowAttrs;
     int xtest_event_base, xtest_error_base, xtest_major, xtest_minor;
+    uint64_t deadline_ms = 0;
 
     memset(&snapshot, 0, sizeof(snapshot));
     progname = argv[0];
@@ -518,12 +704,15 @@ int main(int argc, char **argv)
         goto exit;
     }
 
-    while ((opt = getopt(argc, argv, "sokrw:c:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "sokrfaw:c:b:t:W:Vvh")) != -1) {
         switch (opt) {
             case 's': optJustScan = 1; break;
             case 'o': optOneMatch = 1; break;
             case 'k': optKeepPosition = 1; break;
             case 'r': optRandom = 1; break;
+            case 'f': optFreshSnapshot = 1; break;
+            case 'a': optAllowOverlap = 1; break;
+            case 'V': optVerbose = 1; break;
 
             case 'w': {
                 unsigned long parsed = 0;
@@ -546,6 +735,41 @@ int main(int argc, char **argv)
                     goto exit;
                 }
                 optClicksPerMatch = (uchar)parsed;
+                break;
+            }
+            case 'b': {
+                unsigned long parsed = 0;
+                if (parse_ulong_arg(optarg, &parsed) != 0 ||
+                    parsed < 1 || parsed > 3) {
+                    fprintf(stderr, "%s: invalid mouse button '%s' (expected 1-3)\n",
+                            progname, optarg);
+                    res = SH_EXIT_ERROR;
+                    goto exit;
+                }
+                optButton = (parsed == 1) ? Button1 :
+                            (parsed == 2) ? Button2 : Button3;
+                break;
+            }
+            case 't': {
+                unsigned long parsed = 0;
+                if (parse_ulong_arg(optarg, &parsed) != 0 || parsed > 255) {
+                    fprintf(stderr, "%s: invalid tolerance '%s' (expected 0-255)\n",
+                            progname, optarg);
+                    res = SH_EXIT_ERROR;
+                    goto exit;
+                }
+                optTolerance = (uchar)parsed;
+                break;
+            }
+            case 'W': {
+                unsigned long parsed = 0;
+                if (parse_ulong_arg(optarg, &parsed) != 0) {
+                    fprintf(stderr, "%s: invalid wait duration '%s'\n",
+                            progname, optarg);
+                    res = SH_EXIT_ERROR;
+                    goto exit;
+                }
+                optWaitSeconds = parsed;
                 break;
             }
 
@@ -572,12 +796,28 @@ int main(int argc, char **argv)
         goto exit;
     }
 
+    target_count = (size_t)(argc - optind);
+    targets = calloc(target_count, sizeof(Image));
+    if (!targets) {
+        fprintf(stderr, "%s: out of memory\n", progname);
+        res = SH_EXIT_ERROR;
+        goto exit;
+    }
+
+    /* Preload all target PNGs once (avoids re-decoding during -W polling) */
+    for (size_t i = 0; i < target_count; i++) {
+        if (load_png_rgba(argv[optind + (int)i], &targets[i]) != 0) {
+            res = SH_EXIT_ERROR;
+            goto free_targets_and_exit;
+        }
+    }
+
     display = XOpenDisplay(NULL);
     if (!display) {
         fprintf(stderr, "%s: unable to open display '%s'\n",
                 progname, XDisplayName(NULL));
         res = SH_EXIT_ERROR;
-        goto exit;
+        goto free_targets_and_exit;
     }
 
     if (!optJustScan &&
@@ -592,34 +832,6 @@ int main(int argc, char **argv)
     XSetErrorHandler(x11_error_handler);
 
     window = (win_id) ? (Window)win_id : DefaultRootWindow(display);
-    x11_error_occurred = 0;
-    if (!XGetWindowAttributes(display, window, &windowAttrs) || x11_error_occurred) {
-        fprintf(stderr, "%s: unable to inspect window 0x%lx (X11 error %d)\n",
-                progname, (unsigned long)window, x11_error_code);
-        res = SH_EXIT_ERROR;
-        goto free_display_and_exit;
-    }
-
-    x11_error_occurred = 0;
-    xsnapshot = XGetImage(display, window, 0, 0,
-                          (unsigned int)windowAttrs.width,
-                          (unsigned int)windowAttrs.height,
-                          AllPlanes, ZPixmap);
-    if (!xsnapshot || x11_error_occurred) {
-        fprintf(stderr, "%s: unable to capture image for window 0x%lx "
-                        "(window may be unmapped or partially off-screen, X11 error %d)\n",
-                progname, (unsigned long)window, x11_error_code);
-        res = SH_EXIT_ERROR;
-        goto free_everything_and_exit;
-    }
-
-    if (ximage_to_rgba(xsnapshot, &snapshot) != 0) {
-        fprintf(stderr, "%s: failed to decode captured X11 image\n", progname);
-        res = SH_EXIT_ERROR;
-        goto free_everything_and_exit;
-    }
-    XDestroyImage(xsnapshot);
-    xsnapshot = NULL;
 
     /* Remember the initial cursor position in root coordinates */
     have_initial_pointer = XQueryPointer(display, window, &root, &child,
@@ -629,26 +841,46 @@ int main(int argc, char **argv)
         seed_rng();
     }
 
-    do {
-        ret = seek_and_click(argv[optind], display, window, &snapshot);
+    if (optWaitSeconds > 0) {
+        deadline_ms = monotonic_ms() + (uint64_t)optWaitSeconds * 1000ULL;
+    }
 
-        /* Set status to error if unable to read any of target images */
-        if (ret < 0) {
+    for (;;) {
+        if (capture_x11_window(display, window, &snapshot) != 0) {
             res = SH_EXIT_ERROR;
-            break;
-        } else if (ret > 0) {
-            res = SH_EXIT_MATCH;
+            goto free_everything_and_exit;
+        }
 
-            if (!optJustScan) {
-                cursorMoved = 1;
+        for (size_t i = 0; i < target_count; i++) {
+            if (i > 0 && optFreshSnapshot) {
+                if (capture_x11_window(display, window, &snapshot) != 0) {
+                    res = SH_EXIT_ERROR;
+                    goto free_everything_and_exit;
+                }
             }
 
-            if (optOneMatch) {
-                /* Do not proceed with the rest of target files (if any) */
-                break;
+            ret = seek_and_click(argv[optind + (int)i], &targets[i],
+                                 display, window, &snapshot);
+            if (ret < 0) {
+                res = SH_EXIT_ERROR;
+                goto free_everything_and_exit;
+            } else if (ret > 0) {
+                res = SH_EXIT_MATCH;
+                if (!optJustScan) {
+                    cursorMoved = 1;
+                }
+                if (optOneMatch) {
+                    break;
+                }
             }
         }
-    } while (++optind < argc);
+
+        if (res == SH_EXIT_MATCH || optWaitSeconds == 0 ||
+            monotonic_ms() >= deadline_ms) {
+            break;
+        }
+        msleep(200U);
+    }
 
     if (cursorMoved && !optKeepPosition && have_initial_pointer) {
         /* Return cursor to its original position on the root window */
@@ -659,12 +891,16 @@ int main(int argc, char **argv)
 
 free_everything_and_exit:
     image_free(&snapshot);
-    if (xsnapshot) {
-        XDestroyImage(xsnapshot);
-    }
 free_display_and_exit:
     XFlush(display);
     XCloseDisplay(display);
+free_targets_and_exit:
+    if (targets) {
+        for (size_t i = 0; i < target_count; i++) {
+            image_free(&targets[i]);
+        }
+        free(targets);
+    }
 exit:
     return res;
 }
