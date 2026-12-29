@@ -4,9 +4,7 @@
 PREFIX     ?= /usr/local
 CC         ?= gcc
 PKG_CONFIG ?= pkg-config
-PROG       := screenhunter
-TEST_BIN   := tests/test_matcher
-UNAME_S    := $(shell uname -s)
+UNAME_S    := $(shell uname -s 2>/dev/null || echo Windows)
 
 CFLAGS     ?= -O2 -Wall -Wextra -Wpedantic
 OBJCFLAGS  ?= -O2 -Wall -Wextra -fobjc-arc
@@ -16,6 +14,21 @@ C_SRCS     := screenhunter.c $(CORE_SRCS)
 OBJC_SRCS  :=
 EXTRA_CFLAGS :=
 EXTRA_LIBS   :=
+EXEEXT     :=
+
+IS_WINDOWS := 0
+ifeq ($(OS),Windows_NT)
+IS_WINDOWS := 1
+endif
+ifneq (,$(findstring MINGW,$(UNAME_S)))
+IS_WINDOWS := 1
+endif
+ifneq (,$(findstring MSYS,$(UNAME_S)))
+IS_WINDOWS := 1
+endif
+ifneq (,$(findstring CYGWIN,$(UNAME_S)))
+IS_WINDOWS := 1
+endif
 
 PNG_CFLAGS := $(shell $(PKG_CONFIG) --cflags libpng 2>/dev/null)
 PNG_LIBS   := $(shell $(PKG_CONFIG) --libs libpng 2>/dev/null)
@@ -31,7 +44,13 @@ PNG_LIBS   := -lpng
 endif
 endif
 
-ifeq ($(UNAME_S),Darwin)
+ifeq ($(IS_WINDOWS),1)
+EXEEXT       := .exe
+C_SRCS       += backend_win32.c
+EXTRA_CFLAGS += -DSH_BACKEND_WIN32
+EXTRA_LIBS   += -lgdi32 -luser32
+C_STD_FLAGS  := -std=c99
+else ifeq ($(UNAME_S),Darwin)
 OBJC_SRCS    += backend_macos.m
 EXTRA_CFLAGS += -DSH_BACKEND_MACOS
 EXTRA_LIBS   += -framework ScreenCaptureKit -framework CoreGraphics \
@@ -58,6 +77,8 @@ EXTRA_CFLAGS += -DSH_BACKEND_WAYLAND
 endif
 endif
 
+PROG      := screenhunter$(EXEEXT)
+TEST_BIN  := tests/test_matcher$(EXEEXT)
 C_OBJS    := $(C_SRCS:.c=.o)
 OBJC_OBJS := $(OBJC_SRCS:.m=.o)
 ALL_OBJS  := $(C_OBJS) $(OBJC_OBJS)
